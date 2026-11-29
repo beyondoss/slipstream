@@ -829,6 +829,107 @@ pub fn resume_start_sequence(revision: u64) -> (r: Option<u64>)
     if revision == u64::MAX { None } else { Some(revision + 1) }
 }
 
+/// What a watch does when the fold's cursor belongs to another incarnation of the stream (the bucket was deleted and recreated).
+/// Chosen per watch by [`BatchConfig::on_foreign`](crate::BatchConfig::on_foreign).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignPolicy {
+    /// The fold is a derived view of the bucket: repair it against the stream that exists now (the armed [`RepairMode`]), which
+    /// deletes the keys the new stream does not hold. The default.
+    Repair,
+    /// The fold is the only full copy (its consumer is the bucket's writer): never touch it. The watch ends with
+    /// [`KvError::Foreign`](crate::KvError::Foreign) and the fold stays complete at its old cursor, until the caller
+    /// re-anchors it with [`WatchCursor::adopt_incarnation`](crate::WatchCursor::adopt_incarnation).
+    Hold,
+}
+
+/// What [`foreign_action`] decided for one foreign cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignAction {
+    /// Repair the fold as an unanchored fold against the current stream ([`RepairMode`] decides how).
+    Repair,
+    /// No repair armed: the watch fails with `KvError::ForeignCursor`; the fold is untouched.
+    Refuse,
+    /// Hold: the watch fails with `KvError::Foreign`; the fold is untouched.
+    Hold,
+}
+
+/// THE foreign-cursor policy: what a watch does with a cursor of another incarnation. `Hold` wins over whatever repair is armed
+/// (it is the explicit statement that the fold is not derived), so a held fold is never repaired, and only `Hold` yields the typed
+/// outcome. `Repair` is the behaviour before the policy existed, unchanged: repair when anything is armed, otherwise refuse.
+pub fn foreign_action(policy: ForeignPolicy, mode: RepairMode) -> (r: ForeignAction)
+    ensures
+        r == foreign_action_spec(policy, mode),
+        // Never a repair of a held fold: it keeps every key.
+        policy is Hold ==> r is Hold,
+        // The default is what it always was.
+        policy is Repair ==> (r is Repair <==> !(mode is None)),
+        policy is Repair ==> (r is Refuse <==> mode is None),
+{
+    // Mutation (model tests only): a fold meant to be held is repaired like a derived view.
+    let policy = if cfg!(feature = "mut_hold_repairs") { ForeignPolicy::Repair } else { policy };
+    // Mutation (model tests only): the default holds, so every existing consumer changes behaviour.
+    let policy = if cfg!(feature = "mut_repair_holds") { ForeignPolicy::Hold } else { policy };
+    match policy {
+        ForeignPolicy::Hold => ForeignAction::Hold,
+        ForeignPolicy::Repair => match mode {
+            RepairMode::None => ForeignAction::Refuse,
+            _ => ForeignAction::Repair,
+        },
+    }
+}
+
+/// [`foreign_action`]'s table.
+pub open spec fn foreign_action_spec(policy: ForeignPolicy, mode: RepairMode) -> ForeignAction {
+    match policy {
+        ForeignPolicy::Hold => ForeignAction::Hold,
+        ForeignPolicy::Repair => match mode {
+            RepairMode::None => ForeignAction::Refuse,
+            _ => ForeignAction::Repair,
+        },
+    }
+}
+
+/// THEOREM (the policy alone decides): whatever repair is armed, `Hold` is decided by the policy and by nothing else, and no other
+/// policy yields it, so arming a repair never repairs a held fold and a default consumer is never held.
+pub proof fn only_hold_holds(policy: ForeignPolicy, mode: RepairMode)
+    ensures
+        foreign_action_spec(policy, mode) is Hold <==> policy is Hold,
+{
+}
+
+/// THE adoption position: where a consumer that has re-anchored a held fold on the stream `new` (its `Foreign::new_incarnation`) resumes:
+/// before the first revision of that incarnation, so the watch re-lists the stream and then follows it. Its rank is 0, below every
+/// revision of the stream; it records the stream's incarnation, so the same stream admits it ([`same_incarnation`]) and the old one
+/// never did.
+pub fn adopted_position(new: u64) -> (r: Pos)
+    ensures
+        r == adopted_position_spec(new),
+{
+    // Mutation (model tests only): the adopted cursor records no incarnation (an unrecorded cursor is admitted by position alone).
+    let origin = if cfg!(feature = "mut_adopt_unrecorded") { 0 } else { new };
+    Pos { origin, rank: 0 }
+}
+
+/// [`adopted_position`]'s table.
+pub open spec fn adopted_position_spec(new: u64) -> Pos {
+    Pos { origin: new, rank: 0 }
+}
+
+/// THEOREM (liveness of the hold: the retry succeeds): the adopted position is a position of the stream `new` for any
+/// `last_sequence`, so the resume that follows an adoption is never refused as foreign by that stream, and it is strictly below every
+/// revision of it, so the watch misses nothing of the new stream. The hold is stateless (the policy alone), so it clears exactly
+/// when the caller adopts; no timer is involved.
+pub proof fn an_adopted_position_is_the_new_streams_and_precedes_it(new: u64, last: u64, rank: u64)
+    requires
+        new != 0,
+        rank >= 1,
+    ensures
+        adopted_position_spec(new).origin == new,
+        same_incarnation_spec(Some(adopted_position_spec(new).origin), adopted_position_spec(new).rank, new, last),
+        pos_lt(adopted_position_spec(new), Pos { origin: new, rank }),
+{
+}
+
 } // verus!
 
 /// [`listing_is_truth`] for retention as a watcher reports it: `None` when

@@ -191,6 +191,25 @@ impl WatchCursor {
         self.as_u64().unwrap_or(0)
     }
 
+    /// The resume cursor that re-anchors a fold held by
+    /// [`ForeignPolicy::Hold`](crate::protocol::ForeignPolicy::Hold) on the stream that replaced
+    /// its own: pass it as `resume` to [`watch_applied`](crate::watch_applied) with the
+    /// [`KvError::Foreign::new_incarnation`] the held watch reported.
+    ///
+    /// It is the position before the first revision of that incarnation
+    /// ([`adopted_position`](crate::protocol::adopted_position)): the watch re-lists the new stream
+    /// over the fold (puts replace, nothing is deleted by the re-list itself) and then follows it,
+    /// and from then on a key the new stream deletes is deleted from the fold like any other. A key
+    /// the new stream never wrote stays in the fold: removing one is the caller's. The fold's
+    /// persisted cursor stays the old incarnation's until the first batch commits, so a crash
+    /// before it is held again and adopted again: adoption is idempotent. A `new` of 0 is no
+    /// incarnation and records nothing.
+    #[must_use]
+    pub fn adopt_incarnation(new: u64) -> Self {
+        let at = crate::protocol::adopted_position(new);
+        Self::from_version(VersionToken::from_u64(at.rank).with_origin(at.origin))
+    }
+
     /// A cursor with no position that records only which stream incarnation a
     /// fold's data is of: what a fold persists BEFORE its first data, so a
     /// first checkpoint that tears still names its stream.
@@ -262,6 +281,22 @@ pub enum KvError {
     /// must discard the cursor and the fold built on it.
     #[error("watch cursor belongs to a different incarnation of the stream (bucket recreated)")]
     ForeignCursor,
+    /// The fold belongs to another incarnation of the stream (the bucket was deleted and
+    /// recreated) and the watch was run with
+    /// [`ForeignPolicy::Hold`](crate::protocol::ForeignPolicy::Hold): nothing was repaired,
+    /// deleted or overwritten, and the fold is exactly what it was, complete at its old
+    /// cursor. Republish what the new stream must hold, then resume with
+    /// [`WatchCursor::adopt_incarnation`] of `new_incarnation`.
+    #[error(
+        "the fold belongs to another incarnation of the stream (bucket recreated); held, not repaired"
+    )]
+    Foreign {
+        /// The incarnation (the stream's creation time, Unix ns) the fold's cursor or data records,
+        /// when it records one.
+        old_incarnation: Option<u64>,
+        /// The incarnation of the stream that exists now, when the backend can say.
+        new_incarnation: Option<u64>,
+    },
 }
 
 /// What a backend's retention can do to the log a watch resumes from. These

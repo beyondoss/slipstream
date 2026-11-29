@@ -27,9 +27,9 @@ use std::time::Duration;
 
 use common::TestNats;
 use slipstream::{
-    AppendLogSnapshot, BatchConfig, Connection, ExpiryRepair, ExportRequest, KvStore, KvUpdate,
-    NatsConnection, NatsConnectionConfig, SnapshotStore, StoreConfig, WatchCursor, WatchScope,
-    watch_applied,
+    AppendLogSnapshot, BatchConfig, Connection, ExpiryRepair, ExportRequest, ForeignPolicy,
+    KvError, KvStore, KvUpdate, NatsConnection, NatsConnectionConfig, SnapshotStore, StoreConfig,
+    WatchCursor, WatchScope, watch_applied,
 };
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -92,6 +92,16 @@ fn spawn_node(
     resume: Option<WatchCursor>,
     repair: ExpiryRepair<AppendLogSnapshot>,
 ) -> Node {
+    spawn_node_with(bucket, fold, resume, repair, BatchConfig::default())
+}
+
+fn spawn_node_with(
+    bucket: &Arc<dyn KvStore>,
+    fold: AppendLogSnapshot,
+    resume: Option<WatchCursor>,
+    repair: ExpiryRepair<AppendLogSnapshot>,
+    config: BatchConfig,
+) -> Node {
     let (ex_tx, ex_rx) = mpsc::channel(1);
     let (sd_tx, sd_rx) = watch::channel(false);
     let applied = Arc::new(AtomicU64::new(0));
@@ -103,7 +113,7 @@ fn spawn_node(
         repair,
         Some(fold),
         Some(ex_rx),
-        BatchConfig::default(),
+        config,
         |_: &KvUpdate| Some(()),
         |_: Vec<()>| {},
         move |cur: WatchCursor| applied_w.store(cur.as_u64().unwrap_or(0), Ordering::SeqCst),
@@ -394,4 +404,161 @@ async fn unrecorded_cursor_beyond_the_head_is_refused() {
         .unwrap()
         .expect_err("refused");
     assert!(err.to_string().contains("different incarnation"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// `ForeignPolicy::Hold`: a fold that is the only full copy is never repaired.
+// ---------------------------------------------------------------------------
+
+fn hold() -> BatchConfig {
+    BatchConfig {
+        on_foreign: ForeignPolicy::Hold,
+        ..Default::default()
+    }
+}
+
+/// The fold's keys, read from its file.
+fn fold_keys(path: &Path) -> Vec<String> {
+    let (_, fold) = AppendLogSnapshot::open(path, u64::MAX).expect("reopen the fold");
+    let mut keys: Vec<String> = fold
+        .range("")
+        .expect("range")
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn keys_of(prefix: &str, range: std::ops::Range<u64>) -> Vec<String> {
+    let mut keys: Vec<String> = range.map(|i| format!("{prefix}.{i}")).collect();
+    keys.sort();
+    keys
+}
+
+/// The watch of a held fold whose bucket was recreated: it ends with the typed outcome, naming both
+/// incarnations, and the fold is exactly what it was, under every armed repair (the default
+/// policy repairs the same three, `warm_fold_*_reseeds`).
+async fn held_fold_keeps_every_key(
+    repair: impl Fn(&Arc<dyn KvStore>) -> ExpiryRepair<AppendLogSnapshot>,
+) {
+    let nats = TestNats::start().await;
+    let (_c, old) = open_bucket(&nats).await;
+    let dir = TempDir::new().unwrap();
+    let (path, _) = fold_the_old_stream(&old, dir.path(), 20).await;
+
+    let (_c, new) = recreate(&nats).await;
+    put_all(&new, "new", 25).await;
+
+    let (cursor, fold) = AppendLogSnapshot::open(&path, u64::MAX).unwrap();
+    let node = spawn_node_with(&new, fold, Some(cursor), repair(&new), hold());
+    let err = timeout(Duration::from_secs(10), node.task)
+        .await
+        .expect("a held watch ends, it does not run on")
+        .unwrap()
+        .expect_err("a foreign cursor is held, not resumed");
+    match err {
+        KvError::Foreign {
+            old_incarnation: old_seen,
+            new_incarnation: Some(new_seen),
+        } => {
+            assert!(old_seen.is_some(), "it names the fold's incarnation");
+            assert_ne!(Some(new_seen), old_seen, "and the stream that replaced it");
+        }
+        other => panic!("expected the typed Foreign outcome, got {other:?}"),
+    }
+    // Nothing was repaired, deleted or overwritten, and nothing of the new stream was folded.
+    assert_eq!(
+        fold_keys(&path),
+        keys_of("old", 0..20),
+        "the fold keeps every key"
+    );
+    let (cursor, fold) = AppendLogSnapshot::open(&path, u64::MAX).unwrap();
+    assert_eq!(cursor.as_u64(), Some(20), "at its old cursor");
+    assert_eq!(
+        fold.get("old.7").unwrap().map(|e| e.value),
+        Some(b"old-7".to_vec())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_fold_keeps_every_key_under_a_relist() {
+    held_fold_keeps_every_key(relist).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_fold_keeps_every_key_with_no_repair_armed() {
+    held_fold_keeps_every_key(|_| ExpiryRepair::None).await;
+}
+
+/// HOLD, then ADOPT: the held fold is the only full copy; the caller republishes into the new
+/// stream and adopts it. From then on the fold folds the new stream: a put is folded, a key the new
+/// stream deletes is deleted. A key the caller never republished stays (removing it is the caller's).
+#[tokio::test(flavor = "multi_thread")]
+async fn adopting_the_new_stream_folds_it_normally() {
+    let nats = TestNats::start().await;
+    let (_c, old) = open_bucket(&nats).await;
+    let dir = TempDir::new().unwrap();
+    let (path, _) = fold_the_old_stream(&old, dir.path(), 20).await;
+
+    let (_c, new) = recreate(&nats).await;
+
+    // Held.
+    let (cursor, fold) = AppendLogSnapshot::open(&path, u64::MAX).unwrap();
+    let node = spawn_node_with(&new, fold, Some(cursor), relist(&new), hold());
+    let err = timeout(Duration::from_secs(10), node.task)
+        .await
+        .expect("held")
+        .unwrap()
+        .expect_err("held");
+    let KvError::Foreign {
+        new_incarnation: Some(new_incarnation),
+        ..
+    } = err
+    else {
+        panic!("expected the typed Foreign outcome, got {err:?}");
+    };
+    assert_eq!(fold_keys(&path), keys_of("old", 0..20));
+
+    // The caller republishes what the new stream must hold: 15 of the 20 keys.
+    put_all(&new, "old", 15).await;
+
+    // Adopt, then follow the new stream.
+    let (_, fold) = AppendLogSnapshot::open(&path, u64::MAX).unwrap();
+    let adopted = WatchCursor::adopt_incarnation(new_incarnation);
+    let node = spawn_node_with(&new, fold, Some(adopted), relist(&new), hold());
+    let writer = new.writer().expect("writer");
+    let head = put_all(&new, "later", 1).await;
+    wait_applied(&node, head).await;
+    let deleted_at = {
+        assert!(writer.delete("old.3").await.expect("delete"));
+        put_all(&new, "tail", 1).await
+    };
+    wait_applied(&node, deleted_at).await;
+    stop(node)
+        .await
+        .expect("an adopted fold runs on, held no more");
+
+    let mut want: Vec<String> = keys_of("old", 0..20);
+    want.retain(|k| k != "old.3");
+    want.push("later.0".into());
+    want.push("tail.0".into());
+    want.sort();
+    assert_eq!(
+        fold_keys(&path),
+        want,
+        "the new stream's put and delete were folded; the five keys it never wrote stay"
+    );
+    let (cursor, _) = AppendLogSnapshot::open(&path, u64::MAX).unwrap();
+    assert_eq!(cursor.as_u64(), Some(deleted_at));
+
+    // Restarting from the persisted cursor resumes in the new incarnation: no longer foreign.
+    let (cursor, fold) = AppendLogSnapshot::open(&path, u64::MAX).unwrap();
+    let node = spawn_node_with(&new, fold, Some(cursor), relist(&new), hold());
+    let after = put_all(&new, "after", 1).await;
+    wait_applied(&node, after).await;
+    stop(node)
+        .await
+        .expect("restart after adoption resumes without error");
+    assert!(fold_keys(&path).contains(&"after.0".to_string()));
 }

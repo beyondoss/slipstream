@@ -117,6 +117,12 @@ mut_foreign_keeps_memo = []
 mut_restore_trusts_foreign = []
 # The fold forgets that it saw retention evict current values.
 mut_no_eviction_memo = []
+# A fold meant to be held on a foreign cursor is repaired like a derived view (its keys the new stream lacks are deleted).
+mut_hold_repairs = []
+# The default policy holds: every existing consumer stops repairing a foreign cursor.
+mut_repair_holds = []
+# The adopted cursor records no incarnation, so it is admitted by its position alone.
+mut_adopt_unrecorded = []
 
 [package.metadata.verus]
 verify = true
