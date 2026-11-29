@@ -197,10 +197,15 @@ impl WatchCursor {
     /// [`KvError::Foreign::new_incarnation`] the held watch reported.
     ///
     /// It is the position before the first revision of that incarnation
-    /// ([`adopted_position`](crate::protocol::adopted_position)): the watch re-lists the new stream
-    /// over the fold (puts replace, nothing is deleted by the re-list itself) and then follows it,
-    /// and from then on a key the new stream deletes is deleted from the fold like any other. A key
-    /// the new stream never wrote stays in the fold: removing one is the caller's. The fold's
+    /// ([`adopted_position`](crate::protocol::adopted_position)), and an order: the caller has
+    /// republished into the new stream, so the watch repairs the fold to that stream's listing
+    /// first (the repair `Hold` deferred: synthetic deletes for every fold key the stream does not
+    /// hold, as the armed [`ExpiryRepair`](crate::ExpiryRepair) does for a foreign cursor), then
+    /// re-lists it and follows it. Right after adoption the fold is the new stream, a key it later
+    /// deletes is deleted like any other, and a later expiry behaves like any fold's. With
+    /// `ExpiryRepair::None` there is no reader to list with: the stream is re-listed over the fold
+    /// and keys it does not hold stay. Adopting an incarnation that is no longer the stream's
+    /// (recreated again) is held again. The fold's
     /// persisted cursor stays the old incarnation's until the first batch commits, so a crash
     /// before it is held again and adopted again: adoption is idempotent. A `new` of 0 is no
     /// incarnation and records nothing.
@@ -208,6 +213,13 @@ impl WatchCursor {
     pub fn adopt_incarnation(new: u64) -> Self {
         let at = crate::protocol::adopted_position(new);
         Self::from_version(VersionToken::from_u64(at.rank).with_origin(at.origin))
+    }
+
+    /// The incarnation this cursor adopts, when it is [`adopt_incarnation`](Self::adopt_incarnation)'s
+    /// (rank 0 of a recorded incarnation; no stream's revisions start below 1).
+    pub(crate) fn adopted_origin(&self) -> Option<u64> {
+        let at = self.position();
+        (self.as_u64() == Some(0) && at.origin != 0).then_some(at.origin)
     }
 
     /// A cursor with no position that records only which stream incarnation a

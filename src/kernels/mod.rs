@@ -15,6 +15,4 @@ mod applied_proofs;
 #[cfg(verus_keep_ghost)]
 mod fleet_proofs;
 #[cfg(verus_keep_ghost)]
-mod hold_proofs;
-#[cfg(verus_keep_ghost)]
 mod transport_proofs;

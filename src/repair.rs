@@ -810,6 +810,12 @@ pub(crate) async fn run_watch<S: Send + 'static>(
     // resume position" structural — there is no separate bool whose truth a later
     // edit could let drift from the `Some`.
     let mut resume = resume.filter(|c| !c.is_none());
+    // A held fold re-anchored by the caller ([`WatchCursor::adopt_incarnation`]): not a position
+    // to resume from, but the order to repair the fold against the new stream, now.
+    let adopted = resume.as_ref().and_then(WatchCursor::adopted_origin);
+    if adopted.is_some() {
+        resume = None;
+    }
 
     // A cursor-less start that must be repaired before it watches
     // ([`cursorless_start_needs_repair`]). Retention is read only when the
@@ -820,9 +826,24 @@ pub(crate) async fn run_watch<S: Send + 'static>(
     // (or records none): foreign, repaired like a foreign cursor's fold.
     let mut foreign_start = false;
     let mut own_stream = None;
-    let unanchored_data = unanchored.is_some();
+    let unanchored_data = unanchored.is_some() || adopted.is_some();
     if resume.is_none() {
-        if let Some(provenance) = unanchored
+        if let Some(origin) = adopted {
+            // The caller republished into the stream it adopted, so (with a repair armed) that
+            // stream's listing is the truth and the fold is repaired to it before the watch: the
+            // repair `Hold` deferred, run when the caller says go. The fold's data is the old
+            // stream's whatever the adoption says (`foreign`: its revision numbers decide nothing).
+            let stream = watcher.retention().await?.and_then(|r| r.incarnation);
+            let stale = stream != Some(origin);
+            // The adopted stream is not the one that exists now (recreated again): held again.
+            if stale && foreign_action(on_foreign, mode) == ForeignAction::Hold {
+                return Err(held(health, Some(origin), stream));
+            }
+            foreign_start = true;
+            if !stale {
+                own_stream = stream;
+            }
+        } else if let Some(provenance) = unanchored
             && (mode != RepairMode::None || on_foreign == ForeignPolicy::Hold)
         {
             let stream = watcher.retention().await?.and_then(|r| r.incarnation);
