@@ -123,6 +123,8 @@ mut_hold_repairs = []
 mut_repair_holds = []
 # The adopted cursor records no incarnation, so it is admitted by its position alone.
 mut_adopt_unrecorded = []
+# Adoption follows the new stream without the truth re-list: the held fold's phantom keys stay.
+mut_adopt_skips_relist = []
 
 [package.metadata.verus]
 verify = true

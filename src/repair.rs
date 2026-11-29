@@ -870,7 +870,11 @@ pub(crate) async fn run_watch<S: Send + 'static>(
             RepairMode::Restore | RepairMode::Auto if unanchored_data => None,
             _ => memo.listing_truth(watcher).await?,
         };
-        repair_first = cursorless_start_needs_repair(mode, unanchored_data, truth);
+        // Mutation (model tests only): an adopted fold is taken as empty, so the truth re-list is
+        // skipped and its phantom keys stay (the same input forgery as `mut_unanchored_relist`).
+        let fold_has_data =
+            unanchored_data && !(adopted.is_some() && cfg!(feature = "mut_adopt_skips_relist"));
+        repair_first = cursorless_start_needs_repair(mode, fold_has_data, truth);
         if repair_first && unanchored_data {
             warn!(
                 "the fold holds data but no cursor; repairing it like an expired cursor \
