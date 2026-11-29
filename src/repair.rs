@@ -42,9 +42,9 @@ use crate::health::{RepairState, WatchHealth};
 use crate::kernels::applied::{Action, Event, Refusal, RepairKind};
 use crate::kv::{KvError, KvReader, KvUpdate, KvWatcher, Retention, VersionToken, WatchCursor};
 use crate::protocol::{
-    KeyRestore, KeyState, RepairMode, RepairPlan, cursorless_fold_is_this_stream,
-    cursorless_start_needs_repair, listing_truth, plan_repair, restore_ahead, restore_allowed,
-    restore_key, resume_window_ok, same_incarnation,
+    ForeignAction, ForeignPolicy, KeyRestore, KeyState, RepairMode, RepairPlan,
+    cursorless_fold_is_this_stream, cursorless_start_needs_repair, foreign_action, listing_truth,
+    plan_repair, restore_ahead, restore_allowed, restore_key, resume_window_ok, same_incarnation,
 };
 use crate::snapshot::{SnapshotError, SnapshotStore};
 
@@ -753,6 +753,23 @@ impl<S> EvictionMemo<'_, S> {
     }
 }
 
+/// The watch ends with the fold untouched: a [`ForeignPolicy::Hold`] consumer's foreign cursor.
+/// Nothing is sent to the fold (no repair request), so no key is deleted, overwritten or
+/// re-anchored; the caller republishes and adopts ([`WatchCursor::adopt_incarnation`]).
+fn held(health: Option<&WatchHealth>, old: Option<u64>, new: Option<u64>) -> KvError {
+    warn!(
+        old_incarnation = ?old,
+        new_incarnation = ?new,
+        "the bucket was deleted and recreated and this fold is held: nothing is repaired or \
+         deleted; adopt the new incarnation once the stream is republished"
+    );
+    note(health, RepairState::ForeignCursorRefused);
+    KvError::Foreign {
+        old_incarnation: old,
+        new_incarnation: new,
+    }
+}
+
 /// The watch task: run the underlying watch for `scope`, resuming from
 /// `resume` when it carries a position, with cursor-expiry repair: an expiry
 /// (at resume, or mid-watch from the floor guard) runs the planned repair and
@@ -765,6 +782,7 @@ impl<S> EvictionMemo<'_, S> {
 /// or a populated store started without one). A re-list alone never removes
 /// what it doesn't deliver, so that start is repaired like an expiry at
 /// revision 0 before watching.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_watch<S: Send + 'static>(
     watcher: Arc<dyn KvWatcher>,
     scope: WatchScope,
@@ -774,6 +792,9 @@ pub(crate) async fn run_watch<S: Send + 'static>(
     // [`cursorless_fold_is_this_stream`]).
     unanchored: Option<Option<u64>>,
     repair: Option<RepairHandle<S>>,
+    // What a cursor (or a fold with data and no cursor) of another incarnation does: repaired,
+    // or held untouched ([`foreign_action`]).
+    on_foreign: ForeignPolicy,
     tx: mpsc::Sender<KvUpdate>,
     health: Option<WatchHealth>,
 ) -> Result<(), KvError> {
@@ -789,6 +810,12 @@ pub(crate) async fn run_watch<S: Send + 'static>(
     // resume position" structural — there is no separate bool whose truth a later
     // edit could let drift from the `Some`.
     let mut resume = resume.filter(|c| !c.is_none());
+    // A held fold re-anchored by the caller ([`WatchCursor::adopt_incarnation`]): not a position
+    // to resume from, but the order to repair the fold against the new stream, now.
+    let adopted = resume.as_ref().and_then(WatchCursor::adopted_origin);
+    if adopted.is_some() {
+        resume = None;
+    }
 
     // A cursor-less start that must be repaired before it watches
     // ([`cursorless_start_needs_repair`]). Retention is read only when the
@@ -799,15 +826,34 @@ pub(crate) async fn run_watch<S: Send + 'static>(
     // (or records none): foreign, repaired like a foreign cursor's fold.
     let mut foreign_start = false;
     let mut own_stream = None;
-    let unanchored_data = unanchored.is_some();
+    let unanchored_data = unanchored.is_some() || adopted.is_some();
     if resume.is_none() {
-        if let Some(provenance) = unanchored
-            && mode != RepairMode::None
+        if let Some(origin) = adopted {
+            // The caller republished into the stream it adopted, so (with a repair armed) that
+            // stream's listing is the truth and the fold is repaired to it before the watch: the
+            // repair `Hold` deferred, run when the caller says go. The fold's data is the old
+            // stream's whatever the adoption says (`foreign`: its revision numbers decide nothing).
+            let stream = watcher.retention().await?.and_then(|r| r.incarnation);
+            let stale = stream != Some(origin);
+            // The adopted stream is not the one that exists now (recreated again): held again.
+            if stale && foreign_action(on_foreign, mode) == ForeignAction::Hold {
+                return Err(held(health, Some(origin), stream));
+            }
+            foreign_start = true;
+            if !stale {
+                own_stream = stream;
+            }
+        } else if let Some(provenance) = unanchored
+            && (mode != RepairMode::None || on_foreign == ForeignPolicy::Hold)
         {
             let stream = watcher.retention().await?.and_then(|r| r.incarnation);
             foreign_start = !cursorless_fold_is_this_stream(provenance, stream);
             if !foreign_start {
                 own_stream = stream;
+            }
+            // A fold with data and no cursor of another incarnation: held like a foreign cursor.
+            if foreign_start && foreign_action(on_foreign, mode) == ForeignAction::Hold {
+                return Err(held(health, provenance, stream));
             }
             if foreign_start {
                 warn!(
@@ -824,7 +870,11 @@ pub(crate) async fn run_watch<S: Send + 'static>(
             RepairMode::Restore | RepairMode::Auto if unanchored_data => None,
             _ => memo.listing_truth(watcher).await?,
         };
-        repair_first = cursorless_start_needs_repair(mode, unanchored_data, truth);
+        // Mutation (model tests only): an adopted fold is taken as empty, so the truth re-list is
+        // skipped and its phantom keys stay (the same input forgery as `mut_unanchored_relist`).
+        let fold_has_data =
+            unanchored_data && !(adopted.is_some() && cfg!(feature = "mut_adopt_skips_relist"));
+        repair_first = cursorless_start_needs_repair(mode, fold_has_data, truth);
         if repair_first && unanchored_data {
             warn!(
                 "the fold holds data but no cursor; repairing it like an expired cursor \
@@ -875,24 +925,36 @@ pub(crate) async fn run_watch<S: Send + 'static>(
                 // it is an unanchored fold — repaired like a cursor-less start
                 // that holds data, against the stream that exists now; with
                 // none, the error stands (a re-list alone would leave the old
-                // stream's keys in the fold).
-                Err(KvError::ForeignCursor) if mode != RepairMode::None => {
-                    warn!(
-                        "the bucket was deleted and recreated: the fold's cursor belongs to the \
-                         old stream. Repairing it against the current one as an unanchored fold"
-                    );
-                    note(health, RepairState::Reseeding);
-                    foreign = true;
-                    // The eviction memo is a fact about the stream that was
-                    // evicting: the new one's retention is read afresh.
-                    // Mutation (model tests only): keep it (the pre-fix repair).
-                    memo.seen = memo.seen && cfg!(feature = "mut_foreign_keeps_memo");
-                    WatchCursor::none()
-                }
-                Err(KvError::ForeignCursor) => {
-                    note(health, RepairState::ForeignCursorRefused);
-                    return Err(KvError::ForeignCursor);
-                }
+                // stream's keys in the fold). A `Hold` consumer never repairs:
+                // the watch ends with `KvError::Foreign` and the fold untouched.
+                Err(KvError::ForeignCursor) => match foreign_action(on_foreign, mode) {
+                    ForeignAction::Repair => {
+                        warn!(
+                            "the bucket was deleted and recreated: the fold's cursor belongs to the \
+                             old stream. Repairing it against the current one as an unanchored fold"
+                        );
+                        note(health, RepairState::Reseeding);
+                        foreign = true;
+                        // The eviction memo is a fact about the stream that was evicting:
+                        // the new one's retention is read afresh.
+                        // Mutation (model tests only): keep it (the pre-fix repair).
+                        memo.seen = memo.seen && cfg!(feature = "mut_foreign_keeps_memo");
+                        WatchCursor::none()
+                    }
+                    ForeignAction::Refuse => {
+                        note(health, RepairState::ForeignCursorRefused);
+                        return Err(KvError::ForeignCursor);
+                    }
+                    ForeignAction::Hold => {
+                        let stream = watcher
+                            .retention()
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|r| r.incarnation);
+                        return Err(held(health, cursor.origin(), stream));
+                    }
+                },
                 other => return other,
             }
         };

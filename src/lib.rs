@@ -55,6 +55,7 @@ pub use health::{
 };
 pub use kernels::applied as cursor_kernel;
 pub use kernels::protocol;
+pub use kernels::protocol::ForeignPolicy;
 pub use kv::{
     KvEntry, KvError, KvPurge, KvReader, KvTtl, KvUpdate, KvWatcher, KvWriter, Retention,
     VersionToken, WatchCursor,

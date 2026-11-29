@@ -95,7 +95,10 @@ pub enum RepairState {
     /// as in [`Preset::node_slice`](crate::Preset::node_slice)): the watch
     /// fails with `KvError::ForeignCursor` rather than keep the old stream's
     /// keys, and its restart fails the same way. Sticky. Needs an operator to
-    /// discard the fold and cold-boot it.
+    /// discard the fold and cold-boot it. Also the state of a fold held by
+    /// [`ForeignPolicy::Hold`](crate::ForeignPolicy::Hold): the watch ends with
+    /// `KvError::Foreign`, the fold untouched, until the caller adopts the new
+    /// incarnation ([`WatchCursor::adopt_incarnation`](crate::WatchCursor::adopt_incarnation)).
     ForeignCursorRefused,
     /// A restore is needed, but no usable artifact exists yet: none is
     /// published, the newest is not ahead of the fold, or it could not be

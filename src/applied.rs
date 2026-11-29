@@ -71,6 +71,7 @@ use crate::kernels::applied::{
     step,
 };
 use crate::kv::{KvError, KvUpdate, KvWatcher, Retention, WatchCursor};
+use crate::protocol::ForeignPolicy;
 use crate::repair::{self, ExpiryRepair};
 use crate::snapshot::{SnapshotError, SnapshotStore};
 
@@ -150,6 +151,15 @@ pub struct BatchConfig {
     /// and poll [`snapshot`](WatchHealth::snapshot). Use one per watch, and
     /// the same one across its restarts. `None` records nothing.
     pub health: Option<WatchHealth>,
+    /// What the watch does when the fold's cursor belongs to another incarnation of the stream
+    /// (the bucket was deleted and recreated). [`ForeignPolicy::Repair`] (the default) repairs
+    /// the fold against the stream that exists now, which deletes the keys that stream lacks:
+    /// right for a view derived from the bucket. [`ForeignPolicy::Hold`] never touches the fold:
+    /// the watch ends with [`KvError::Foreign`] and the fold stays complete at its old cursor.
+    /// Use it when the fold is the only full copy, for instance when its consumer is the bucket's
+    /// only writer. Resume with [`WatchCursor::adopt_incarnation`] once the new stream is
+    /// republished. See `ARCHITECTURE.md`, "Foreign cursor".
+    pub on_foreign: ForeignPolicy,
 }
 
 impl Default for BatchConfig {
@@ -162,6 +172,7 @@ impl Default for BatchConfig {
             max: 100,
             channel_capacity: 256,
             health: None,
+            on_foreign: ForeignPolicy::Repair,
         }
     }
 }
@@ -428,6 +439,7 @@ where
             resume,
             unanchored,
             repair,
+            config.on_foreign,
             tx,
             config.health.clone(),
         ));
