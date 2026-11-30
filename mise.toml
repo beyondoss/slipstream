@@ -9,7 +9,7 @@ activate_aggressive = true
 rust = { version = "1.92", components = "clippy,rustfmt" }
 yamlfmt = "0.12.1"
 dprint = "0.50.2"
-"ubi:nats-io/nats-server" = "2.14.1"
+"github:nats-io/nats-server" = "2.14.1"
 # Real-S3 transport tests (tests/transport_s3.rs): single static binaries, no
 # Docker — same pattern as nats-server. mc creates the test bucket. MinIO no
 # longer publishes community server binaries (dl.min.io answers 410 Gone), so
