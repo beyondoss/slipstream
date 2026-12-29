@@ -124,62 +124,141 @@ async fn two_hundred_thousand_keys_are_listed_whole() {
     watch.abort();
 }
 
-/// Writes made while a listing runs neither drop a live key from it nor show a
-/// key twice. With history 1 an overwritten key leaves its old position, so
-/// counting to the initial number of keys stops before its new one.
+const CHURN_N: usize = 60_000;
+const CHURN: usize = 100;
+/// Deleted before the listing reaches it.
+const GONE_UNLISTED: usize = CHURN_N - CHURN - 1;
+/// Overwritten, then deleted, after the listing has delivered them.
+const REWRITTEN_LISTED: usize = 1;
+const GONE_LISTED: usize = 2;
+
+/// Writes made part way through a listing of keys `0..CHURN_N`: new keys,
+/// overwrites of keys not yet delivered and of one already delivered, and a
+/// delete of each.
+async fn churn(url: &str) {
+    let (_conn, store) = open(url, None).await;
+    let writer = store.writer().expect("writer");
+    // New keys first: they are what made counting to CHURN_N add up.
+    for i in CHURN_N..CHURN_N + CHURN {
+        writer.put(&key(i), b"new").await.expect("put");
+    }
+    for i in (CHURN_N - CHURN..CHURN_N).chain([REWRITTEN_LISTED]) {
+        writer.put(&key(i), b"v2").await.expect("overwrite");
+    }
+    for i in [GONE_UNLISTED, GONE_LISTED] {
+        writer.delete(&key(i)).await.expect("delete");
+    }
+}
+
+/// Every key live after [`churn`] and its value, in key order.
+fn after_churn() -> Vec<(String, &'static str)> {
+    (0..CHURN_N + CHURN)
+        .filter(|&i| i != GONE_UNLISTED && i != GONE_LISTED)
+        .map(|i| {
+            let value = match i {
+                _ if i >= CHURN_N => "new",
+                _ if i >= CHURN_N - CHURN || i == REWRITTEN_LISTED => "v2",
+                _ => "v",
+            };
+            (key(i), value)
+        })
+        .collect()
+}
+
+/// Run `list` over a connection that pauses after about a megabyte, [`churn`]
+/// the bucket while it is paused, and return what the listing made of it.
+async fn list_across_churn<T: Send + 'static>(list: impl AsyncFnOnce(Arc<dyn KvStore>) -> T) -> T {
+    let nats = TestNats::start().await;
+    let (_conn, _store) = open(&nats.url, None).await;
+    seed(&nats.url, CHURN_N).await;
+
+    let proxy = CutProxy::start(&nats.url).await;
+    let (_conn, store) = open(&proxy.url, None).await;
+    proxy.hold_after(1024 * 1024);
+    let (got, ()) = tokio::join!(list(store), async {
+        proxy.held().await;
+        churn(&nats.url).await;
+        proxy.release();
+    });
+    got
+}
+
+/// `keys()` is each live key once: no key lost to an overwrite, none listed
+/// twice, none deleted on the way.
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_across_writes_are_each_live_key_once() {
+    let mut keys =
+        list_across_churn(async |store| store.reader().keys("").await.expect("keys")).await;
+    keys.sort();
+    let want: Vec<String> = after_churn().into_iter().map(|(k, _)| k).collect();
+    assert!(
+        keys == want,
+        "{} keys listed, {} live; wrongly listed {:?}",
+        keys.len(),
+        want.len(),
+        keys.iter()
+            .filter(|k| want.binary_search(k).is_err())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// `scan()` is each live key once, with its latest value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_across_writes_is_each_live_key_once_with_its_latest_value() {
+    let mut entries =
+        list_across_churn(async |store| store.reader().scan("").await.expect("scan")).await;
+    entries.sort_by(|a, b| a.key.cmp(&b.key));
+    let got: Vec<(String, &[u8])> = entries
+        .iter()
+        .map(|e| (e.key.clone(), e.value.as_slice()))
+        .collect();
+    let want = after_churn();
+    assert_eq!(got.len(), want.len(), "entries against live keys");
+    assert!(
+        got.iter()
+            .zip(&want)
+            .all(|(g, w)| g.0 == w.0 && g.1 == w.1.as_bytes()),
+        "a listed key or value is not the bucket's"
+    );
+}
+
+/// `for_each_key` streams, so it cannot take a key back, but it never misses a
+/// key live throughout. With history 1 an overwritten key leaves its old
+/// position, so counting to the initial number of keys stops before its new one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_overwritten_during_a_listing_is_still_listed() {
-    const N: usize = 60_000;
-    const CHURN: usize = 100;
     let nats = TestNats::start().await;
     let (_conn, store) = open(&nats.url, None).await;
-    seed(&nats.url, N).await;
+    seed(&nats.url, CHURN_N).await;
 
     // Run from the listing's first delivery, while the rest is still to come.
     let url = nats.url.clone();
-    let churn = move || {
+    let mut pending = Some(move || {
         std::thread::spawn(move || {
             tokio::runtime::Runtime::new()
                 .expect("runtime")
-                .block_on(async {
-                    let (_conn, store) = open(&url, None).await;
-                    let writer = store.writer().expect("writer");
-                    // New keys first: they are what made the old count add up.
-                    for i in N..N + CHURN {
-                        writer.put(&key(i), b"new").await.expect("put");
-                    }
-                    for i in N - CHURN..N {
-                        writer.put(&key(i), b"v2").await.expect("overwrite");
-                    }
-                    writer
-                        .delete(&key(N - CHURN - 1))
-                        .await
-                        .expect("delete a key not yet listed");
-                });
+                .block_on(churn(&url));
         })
         .join()
         .expect("churn");
-    };
+    });
 
-    let reader = store.reader();
     let mut listed = HashSet::new();
-    let mut churn = Some(churn);
-    reader
+    store
+        .reader()
         .for_each_key("", &mut |k| {
-            if let Some(churn) = churn.take() {
+            if let Some(churn) = pending.take() {
                 churn();
             }
             listed.insert(k);
         })
         .await
         .expect("for_each_key");
-    let missing = (0..N + CHURN)
-        .filter(|i| *i != N - CHURN - 1 && !listed.contains(&key(*i)))
+    let missing = after_churn()
+        .iter()
+        .filter(|(k, _)| !listed.contains(k))
         .count();
     assert_eq!(missing, 0, "live keys missing from the listing");
-
-    let entries = reader.scan("").await.expect("scan");
-    assert_eq!(entries.len(), N + CHURN - 1);
 }
 
 /// The connection is cut part way through, and the client gives up on it: the
@@ -206,9 +285,11 @@ async fn a_cut_connection_is_an_error_not_a_short_listing() {
     }
 }
 
-/// The connection drops once and comes back: the listing is whole or it fails.
+/// The connection drops once part way through and the client reconnects. What
+/// was in flight is gone, so that listing fails; it never comes back short. The
+/// next one, over the reconnected client, is whole.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reconnect_mid_listing_is_whole_or_an_error() {
+async fn a_reconnect_mid_listing_is_an_error_and_the_next_listing_is_whole() {
     const N: usize = 50_000;
     let nats = TestNats::start().await;
     let (_conn, _store) = open(&nats.url, None).await;
@@ -217,11 +298,17 @@ async fn a_reconnect_mid_listing_is_whole_or_an_error() {
     let proxy = CutProxy::start(&nats.url).await;
     let (_conn, store) = open(&proxy.url, None).await;
     proxy.drop_once_after(1024 * 1024);
-    let got = store.reader().keys("").await.map(|k| k.len());
+    let reader = store.reader();
+    let got = reader.keys("").await.map(|k| k.len());
     assert!(proxy.was_cut(), "the listing never reached the cut");
+    eprintln!("the listing across the reconnect: {got:?}");
     assert!(
-        matches!(got, Err(_) | Ok(N)),
-        "a short listing returned as whole: {got:?}"
+        got.is_err(),
+        "a listing across a reconnect returned {got:?}"
+    );
+    assert_eq!(
+        reader.keys("").await.expect("keys after reconnect").len(),
+        N
     );
 }
 

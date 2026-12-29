@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 #[derive(Default)]
 struct State {
@@ -14,6 +14,11 @@ struct State {
     /// Whether new connections are refused after the cut.
     refuse: AtomicBool,
     cut: AtomicBool,
+    /// Server-to-client bytes left before forwarding pauses; `i64::MAX` = not
+    /// armed.
+    hold: AtomicI64,
+    held: Notify,
+    release: Notify,
 }
 
 pub struct CutProxy {
@@ -28,6 +33,7 @@ impl CutProxy {
         let url = format!("nats://{}", listener.local_addr().expect("proxy address"));
         let state = Arc::new(State {
             budget: AtomicI64::new(i64::MAX),
+            hold: AtomicI64::new(i64::MAX),
             ..Default::default()
         });
         let (cut, _) = watch::channel(0u64);
@@ -55,6 +61,21 @@ impl CutProxy {
         self.state.budget.store(bytes, Ordering::SeqCst);
     }
 
+    /// Stop forwarding from the server after `bytes` more, until
+    /// [`release`](Self::release). Nothing is lost.
+    pub fn hold_after(&self, bytes: i64) {
+        self.state.hold.store(bytes, Ordering::SeqCst);
+    }
+
+    /// Wait until forwarding has paused.
+    pub async fn held(&self) {
+        self.state.held.notified().await;
+    }
+
+    pub fn release(&self) {
+        self.state.release.notify_one();
+    }
+
     pub fn was_cut(&self) -> bool {
         self.state.cut.load(Ordering::SeqCst)
     }
@@ -79,6 +100,13 @@ async fn pipe(client: TcpStream, server: TcpStream, state: Arc<State>, cut: watc
                 state.cut.store(true, Ordering::SeqCst);
                 cut.send_modify(|c| *c += 1);
                 return;
+            }
+            if state.hold.load(Ordering::SeqCst) != i64::MAX
+                && state.hold.fetch_sub(n as i64, Ordering::SeqCst) <= n as i64
+            {
+                state.hold.store(i64::MAX, Ordering::SeqCst);
+                state.held.notify_one();
+                state.release.notified().await;
             }
             if client_write.write_all(&buf[..n]).await.is_err() {
                 return;

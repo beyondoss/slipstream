@@ -38,11 +38,20 @@ const KV_OP_TIMEOUT: Duration = Duration::from_secs(30);
 /// (each delivery resets the inactivity timer).
 const CONSUMER_INACTIVE_THRESHOLD: Duration = Duration::from_secs(300);
 
-/// Messages a `keys()`/`scan()` pull request asks for. It bounds what a listing
-/// holds in flight, whatever the size of the bucket, and must stay below the
-/// client's subscription capacity (65,536 by default): a client configured
-/// below it gets an error from a large listing, never a partial one.
-const LIST_BATCH: usize = 4096;
+/// Messages a `keys()`/`scan()` pull request asks for. No more than 1,024: a
+/// customer's machine reaches NATS through Beyond's node-relay, which refuses a
+/// larger pull, so every listing of theirs would fail.
+const LIST_BATCH: usize = 1024;
+
+/// Pull requests kept in flight, so a large listing does not wait a round trip
+/// for every batch. What is in flight must stay below the client's subscription
+/// capacity (65,536 by default): a client configured below it gets an error from
+/// a large listing, never a partial one.
+const LIST_WINDOW: u64 = 4;
+
+/// Status replies in a row, with no message between them, before a listing gives
+/// up. The requests in flight can each end with one.
+const LIST_MAX_STATUSES: u64 = 4 * LIST_WINDOW;
 
 /// Extra deliveries a listing accepts from writes made while it runs, before it
 /// gives up with an error (the greater of this and the listing's initial size).
@@ -703,6 +712,7 @@ impl KvStore for NatsKvStore {
     fn reader(&self) -> Arc<dyn KvReader> {
         Arc::new(NatsKvReader {
             kv: self.kv.clone(),
+            client: self.client.clone(),
             js: self.js.clone(),
             bucket: self.name.clone(),
         })
@@ -732,6 +742,7 @@ impl KvStore for NatsKvStore {
 
 struct NatsKvReader {
     kv: Store,
+    client: async_nats::Client,
     js: async_nats::jetstream::Context,
     // The bucket name is known at construction (it's the store's name), so
     // `consume_last_per_subject` builds its subject filters from this field
@@ -885,12 +896,28 @@ fn stream_sequence_from_ack(reply: &str) -> Option<u64> {
 /// from a JetStream ACK subject ([`stream_sequence_from_ack`] has the shapes;
 /// the timestamp is two tokens after the sequence).
 fn ack_fields(reply: &str) -> Option<(u64, Option<u64>)> {
+    let (head, seq_idx) = ack_tokens(reply)?;
+    let seq = head[seq_idx].parse::<u64>().ok()?;
+    Some((seq, head[seq_idx + 2].parse::<u64>().ok()))
+}
+
+/// The stream sequence, the consumer sequence, and how many messages the
+/// consumer had left after this one.
+fn ack_delivery(reply: &str) -> Option<(u64, u64, u64)> {
+    let (head, seq_idx) = ack_tokens(reply)?;
+    let field = |i: usize| head[seq_idx + i].parse::<u64>().ok();
+    Some((field(0)?, field(1)?, field(3)?))
+}
+
+/// The leading tokens of a JetStream ACK subject, and where the stream sequence
+/// sits among them.
+fn ack_tokens(reply: &str) -> Option<([&str; 11], usize)> {
     // The stream-seq field sits at index 5 (legacy) or 7 (modern) and the
-    // timestamp two after it, so we only ever read the first 10 tokens. Keep
-    // those in a stack array and count the
-    // remainder with the iterator — no heap `Vec`, which on a large `scan()`
-    // would be one allocation per delivered message.
-    let mut head = [""; 10];
+    // pending count three after it, so we only ever read the first 11 tokens.
+    // Keep those in a stack array and count the remainder with the iterator —
+    // no heap `Vec`, which on a large `scan()` would be one allocation per
+    // delivered message.
+    let mut head = [""; 11];
     let mut count = 0usize;
     for (i, token) in reply.split('.').enumerate() {
         if i < head.len() {
@@ -903,9 +930,7 @@ fn ack_fields(reply: &str) -> Option<(u64, Option<u64>)> {
     }
     // Legacy form has exactly 9 tokens with no domain/account; anything longer
     // carries the two-token `<domain>.<account>` prefix, shifting fields right.
-    let stream_seq_idx = if count == 9 { 5 } else { 7 };
-    let seq = head[stream_seq_idx].parse::<u64>().ok()?;
-    Some((seq, head[stream_seq_idx + 2].parse::<u64>().ok()))
+    Some((head, if count == 9 { 5 } else { 7 }))
 }
 
 /// Unix milliseconds of a server timestamp; 0 (unknown) before the epoch.
@@ -1005,7 +1030,7 @@ impl NatsKvReader {
         .map_err(|e| KvError::OperationFailed(format!("create consumer: {e}")))?;
 
         let kv_prefix = format!("$KV.{bucket}.");
-        let drained = drain_pull(&consumer, |msg, sequence| {
+        let drained = drain_pull(&self.client, &consumer, |msg, sequence| {
             let key = msg
                 .subject
                 .strip_prefix(&kv_prefix)
@@ -1043,10 +1068,17 @@ impl NatsKvReader {
 /// Pull everything a consumer has, handing each message and its stream sequence
 /// to `on_msg`. `Ok` only when the consumer has nothing left and no message was
 /// lost on the way.
+///
+/// Every request names the same inbox. The server shares its deliveries out
+/// among the requests in flight, but sends them in consumer-sequence order, so
+/// on one subscription they arrive in that order and a gap is a lost message.
 async fn drain_pull(
+    client: &async_nats::Client,
     consumer: &async_nats::jetstream::consumer::PullConsumer,
     mut on_msg: impl FnMut(async_nats::Message, u64),
 ) -> Result<(), KvError> {
+    use async_nats::jetstream::consumer::pull::BatchConfig;
+
     let initial = consumer.cached_info().num_pending;
     if initial == 0 {
         return Ok(());
@@ -1054,51 +1086,73 @@ async fn drain_pull(
     let limit = initial.saturating_add(initial.max(LIST_MIN_CATCH_UP));
     let incomplete = |why: String| KvError::OperationFailed(format!("listing incomplete: {why}"));
 
-    let mut received = 0u64;
+    let inbox = async_nats::Subject::from(client.new_inbox());
+    let mut sub = timed(client.subscribe(inbox.clone()))
+        .await?
+        .map_err(|e| incomplete(format!("subscribe inbox: {e}")))?;
+
+    let batch = LIST_BATCH as u64;
+    // `asked` counts the messages the requests in flight are still good for,
+    // plus those received.
+    let (mut received, mut asked, mut statuses) = (0u64, 0u64, 0u64);
     loop {
-        let mut batch = timed(consumer.fetch().max_messages(LIST_BATCH).messages())
-            .await?
-            .map_err(|e| incomplete(format!("pull request: {e}")))?;
-        let before = received;
-        while let Some(msg) = timed(batch.next()).await? {
-            let msg = msg.map_err(|e| incomplete(format!("delivery: {e}")))?;
-            let (sequence, position, pending) = {
-                let info = msg
-                    .info()
-                    .map_err(|e| incomplete(format!("ack subject: {e}")))?;
-                (info.stream_sequence, info.consumer_sequence, info.pending)
+        while asked.saturating_sub(received) <= (LIST_WINDOW - 1) * batch
+            && asked < initial.max(received + 1)
+        {
+            let request = BatchConfig {
+                batch: LIST_BATCH,
+                no_wait: true,
+                ..Default::default()
             };
-            if position != received + 1 {
+            timed(consumer.request_batch(request, inbox.clone()))
+                .await?
+                .map_err(|e| incomplete(format!("pull request: {e}")))?;
+            asked += batch;
+        }
+
+        let msg = timed(sub.next())
+            .await?
+            .ok_or_else(|| incomplete("subscription closed".into()))?;
+
+        if let Some(status) = msg.status {
+            // A request ended short: nothing was left for it, or it was
+            // refused. Only the server can say whether that is the end.
+            statuses += 1;
+            if statuses > LIST_MAX_STATUSES {
                 return Err(incomplete(format!(
-                    "{} messages lost after the first {received}",
-                    position.saturating_sub(received + 1)
+                    "no message after {statuses} status replies, last {status}: {}",
+                    msg.description.unwrap_or_default()
                 )));
             }
-            received = position;
-            on_msg(msg.message, sequence);
-            if pending == 0 {
-                return Ok(());
-            }
-        }
-        if received == before {
-            // An empty batch: either the rest was removed from the stream, or
-            // the connection ate it. Only the server can say which.
             let info = timed(consumer.get_info())
                 .await?
-                .map_err(|e| incomplete(format!("consumer info: {e}")))?;
-            if info.delivered.consumer_sequence != received {
-                return Err(incomplete(format!(
-                    "the server sent {} messages, {received} arrived",
-                    info.delivered.consumer_sequence
-                )));
+                .map_err(|e| incomplete(format!("consumer info after {status}: {e}")))?;
+            // Equal: nothing is on its way. More: keep reading.
+            if info.delivered.consumer_sequence == received {
+                if info.num_pending == 0 {
+                    return Ok(());
+                }
+                asked = received;
             }
-            if info.num_pending == 0 {
-                return Ok(());
-            }
+            continue;
+        }
+        statuses = 0;
+
+        let (sequence, position, pending) = msg
+            .reply
+            .as_deref()
+            .and_then(ack_delivery)
+            .ok_or_else(|| incomplete("a delivery with no readable ack subject".into()))?;
+        if position != received + 1 {
             return Err(incomplete(format!(
-                "{} messages left, none delivered",
-                info.num_pending
+                "{} messages lost after the first {received}",
+                position.saturating_sub(received + 1)
             )));
+        }
+        received = position;
+        on_msg(msg, sequence);
+        if pending == 0 {
+            return Ok(());
         }
         if received > limit {
             return Err(incomplete(format!(
