@@ -9,6 +9,7 @@
 
 pub mod minio;
 pub mod nats;
+pub mod proxy;
 
 #[cfg(feature = "transport")]
 pub mod crash;

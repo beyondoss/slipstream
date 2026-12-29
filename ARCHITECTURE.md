@@ -36,7 +36,7 @@ Disk ──► load(path) ──► replay_log() ──► HashMap<key, KvEntry>
 ```
 reader.get("key")    ──► NATS kv.entry() ──► filter tombstones ──► KvEntry | None
 reader.entry("key")  ──► NATS kv.entry() ──► raw (includes tombstones, for CAS)
-reader.scan("pfx.")  ──► ephemeral push consumer (DeliverPolicy::LastPerSubject) ──► Vec<KvEntry>
+reader.scan("pfx.")  ──► ephemeral pull consumer (DeliverPolicy::LastPerSubject) ──► Vec<KvEntry>
 reader.keys("pfx.")  ──► same consumer, headers_only ──► Vec<String>
 ```
 
@@ -312,17 +312,24 @@ A periodic-only design was rejected by the model checker: deliveries catching th
 
 Scope: this guard is sound only for the All-scope unfiltered resume watch, where every stream message is deliverable and a delivery gap implies a missed message. Prefix-scoped watches deliver sparse revisions — gaps from non-matching subjects are indistinguishable from eviction gaps client-side — and retain the retention-outlives-lag operating axiom.
 
-### scan() and keys() via Ephemeral Push Consumer
+### scan() and keys() via Ephemeral Pull Consumer
 
-Both use `DeliverPolicy::LastPerSubject` — one ephemeral push consumer delivers the latest value per key in a single streaming operation, rather than N sequential `get()` calls. `keys()` adds `headers_only: true` so no value bytes cross the wire.
+Both use `DeliverPolicy::LastPerSubject` — one ephemeral consumer delivers the latest value per key, rather than N sequential `get()` calls. `keys()` adds `headers_only: true` so no value bytes cross the wire.
 
-The consumer is always `AckPolicy::None`. The default `AckPolicy::Explicit` stops delivery after `max_ack_pending` (1000) un-acked messages, silently truncating any bucket with >1000 keys.
+**A listing is whole or it is an error.** Callers delete what a listing does not name, so:
 
-The consumer is created with **subscribe-before-create** ordering: the inbox subscription is registered before the consumer exists, closing a race in async-nats ≤0.46 where early messages arrive before the subscription is ready.
+- The consumer is **pull**: the server sends at most one batch (`LIST_BATCH`, 4096) per request, so in-flight memory is bounded by the batch and a bucket of any size fits the client's subscription. A push consumer with no flow control overflows the subscription (65,536 by default) and drops messages.
+- Consumer sequences must run 1, 2, 3, ...; a gap means a message was lost and the listing fails.
+- It ends only when the server says nothing is left: a delivery with `num_pending == 0`, or an empty batch whose consumer info shows every message sent has arrived and none pending. Every other ending (timeout, closed subscription, consumer gone, error status) is an error.
+- The consumer is always `AckPolicy::None`.
+
+**Writes during a listing.** Draining a fixed count is not enough: with history 1, a key overwritten before the drain reaches it is removed from its old position and its new value is delivered later. So the drain runs until caught up, and `scan()`/`keys()` let those later deliveries (stream sequence past the one read before the consumer was created) replace what they had collected: each key once, as the bucket stood when the listing caught up. (A key removed with no delete marker, by `max_age` or an admin purge, during the listing can still be listed.) `for_each_key` streams instead, so it can hand a key over twice, or hand over one deleted while it ran; it never misses a key live throughout. Writes that outpace the drain fail the listing after `max(initial keys, 100,000)` extra deliveries.
+
+A watch is push-based, but **ordered**: flow control, and a consumer-sequence gap recreates the consumer from the last delivered message, so a slow consumer's dropped messages are delivered again. A watch whose subscription closes on its own (the client gave up on its connection, or was drained) returns `KvError::WatchError`, never `Ok`.
 
 ### ACK Subject Format Parsing in scan()
 
-Each message delivered by the `scan()` push consumer carries the KV revision in its JetStream ACK subject (the message's reply subject). The revision is the stream sequence number, and it sits at a field offset that varies by NATS server version:
+Each message delivered by the `scan()` consumer carries the KV revision in its JetStream ACK subject (the message's reply subject). The revision is the stream sequence number, and it sits at a field offset that varies by NATS server version:
 
 ```
 Legacy (9 tokens):  $JS.ACK.<stream>.<consumer>.<delivered>.<stream_seq>.<consumer_seq>.<ts>.<pending>

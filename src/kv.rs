@@ -556,6 +556,8 @@ pub trait KvReader: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<KvEntry>, KvError>;
 
     /// Get all keys matching a prefix. Returns keys only, not values.
+    ///
+    /// Whole or an error: callers delete what a listing does not name.
     async fn keys(&self, prefix: &str) -> Result<Vec<String>, KvError>;
 
     /// Hand every key [`keys`](Self::keys) would list to `f`, one at a time,
@@ -563,7 +565,9 @@ pub trait KvReader: Send + Sync {
     /// bucket's listing this way rather than holding every key name at once.
     ///
     /// The provided implementation collects [`keys`](Self::keys) and iterates
-    /// it. A backend that can stream should override it.
+    /// it. A backend that can stream should override it. A streaming backend
+    /// may hand a key over twice, or hand over one deleted while the listing
+    /// ran; it never returns `Ok` having missed a key live throughout.
     async fn for_each_key(
         &self,
         prefix: &str,
