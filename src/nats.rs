@@ -1,6 +1,7 @@
 use async_nats::jetstream::kv::Store;
 use async_trait::async_trait;
 use futures::StreamExt;
+use std::collections::HashMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -36,6 +37,26 @@ const KV_OP_TIMEOUT: Duration = Duration::from_secs(30);
 /// than [`KV_OP_TIMEOUT`] so it never reaps a legitimately slow in-flight drain
 /// (each delivery resets the inactivity timer).
 const CONSUMER_INACTIVE_THRESHOLD: Duration = Duration::from_secs(300);
+
+/// Messages a `keys()`/`scan()` pull request asks for. No more than 1,024: a
+/// customer's machine reaches NATS through Beyond's node-relay, which refuses a
+/// larger pull, so every listing of theirs would fail.
+const LIST_BATCH: usize = 1024;
+
+/// Pull requests kept in flight, so a large listing does not wait a round trip
+/// for every batch. What is in flight must stay below the client's subscription
+/// capacity (65,536 by default): a client configured below it gets an error from
+/// a large listing, never a partial one.
+const LIST_WINDOW: u64 = 4;
+
+/// Status replies in a row, with no message between them, before a listing gives
+/// up. The requests in flight can each end with one.
+const LIST_MAX_STATUSES: u64 = 4 * LIST_WINDOW;
+
+/// Extra deliveries a listing accepts from writes made while it runs, before it
+/// gives up with an error (the greater of this and the listing's initial size).
+/// Without a bound, writes that outpace the drain would keep it running forever.
+const LIST_MIN_CATCH_UP: u64 = 100_000;
 
 /// Run a future under [`KV_OP_TIMEOUT`], returning [`KvError::Timeout`] if it
 /// doesn't complete in time. Preserves the inner future's `Result` so callers
@@ -764,7 +785,17 @@ impl KvReader for NatsKvReader {
     async fn keys(&self, prefix: &str) -> Result<Vec<String>, KvError> {
         debug!(prefix = %prefix, "listing keys with prefix");
         let mut keys = Vec::new();
-        self.for_each_key(prefix, &mut |key| keys.push(key)).await?;
+        let mut late = HashMap::new();
+        self.consume_last_per_subject(prefix, true, |msg, key, is_late| {
+            let live = is_live_header(&msg);
+            if is_late {
+                late.insert(key.clone(), live.then_some(key));
+            } else if live {
+                keys.push(key);
+            }
+        })
+        .await?;
+        apply_late(&mut keys, late, |k| k);
         debug!(prefix = %prefix, keys = keys.len(), "keys listing complete");
         Ok(keys)
     }
@@ -774,13 +805,11 @@ impl KvReader for NatsKvReader {
         prefix: &str,
         f: &mut (dyn FnMut(String) + Send),
     ) -> Result<(), KvError> {
-        self.consume_last_per_subject(prefix, true, |msg, key| {
-            // Skip both real KV deletes and CAS tombstones (empty-value Puts
-            // written by delete_with_version). get()/scan() hide the latter, so
-            // keys() must too — otherwise a list-then-get returns phantom keys.
-            // With headers_only the payload is stripped, but NATS adds a
-            // `Nats-Msg-Size` header we use to detect the empty value.
-            if !is_kv_delete(&msg) && !is_empty_value(&msg) {
+        // Streams as the listing arrives, so a key written while it runs can
+        // be handed over twice, and one deleted while it runs can be handed
+        // over before its delete is seen. A key live throughout is never missed.
+        self.consume_last_per_subject(prefix, true, |msg, key, _| {
+            if is_live_header(&msg) {
                 f(key);
             }
         })
@@ -789,8 +818,9 @@ impl KvReader for NatsKvReader {
 
     async fn scan(&self, prefix: &str) -> Result<Vec<KvEntry>, KvError> {
         let mut entries = Vec::new();
-        self.consume_last_per_subject(prefix, false, |msg, key| {
-            if !is_kv_delete(&msg) && !msg.payload.is_empty() {
+        let mut late = HashMap::new();
+        self.consume_last_per_subject(prefix, false, |msg, key, is_late| {
+            let entry = (!is_kv_delete(&msg) && !msg.payload.is_empty()).then(|| {
                 // The KV revision is the stream sequence, carried in the JetStream
                 // ACK subject (the message's reply subject). A revision of 0 means
                 // we couldn't parse it; callers treat that as "unknown version".
@@ -800,18 +830,48 @@ impl KvReader for NatsKvReader {
                     .and_then(stream_sequence_from_ack)
                     .unwrap_or(0);
 
-                entries.push(KvEntry {
-                    key,
+                KvEntry {
+                    key: key.clone(),
                     value: msg.payload.to_vec(),
                     version: VersionToken::from_u64(revision),
-                });
+                }
+            });
+            if is_late {
+                late.insert(key, entry);
+            } else if let Some(entry) = entry {
+                entries.push(entry);
             }
         })
         .await?;
+        apply_late(&mut entries, late, |e| &e.key);
 
         debug!(prefix = %prefix, entries = entries.len(), "scan complete");
         Ok(entries)
     }
+}
+
+/// Skip both real KV deletes and CAS tombstones (empty-value Puts written by
+/// `delete_with_version`) in a `headers_only` delivery. get()/scan() hide the
+/// latter, so keys() must too — otherwise a list-then-get returns phantom keys.
+/// With headers_only the payload is stripped, but NATS adds a `Nats-Msg-Size`
+/// header we use to detect the empty value.
+fn is_live_header(msg: &async_nats::Message) -> bool {
+    !is_kv_delete(msg) && !is_empty_value(msg)
+}
+
+/// Let what was written while a listing ran replace what it had already
+/// collected: `late` holds the last delivery of each such key (`None` = it is
+/// now deleted). The result is each key once, as of when the listing caught up.
+fn apply_late<T>(
+    items: &mut Vec<T>,
+    late: HashMap<String, Option<T>>,
+    key: impl Fn(&T) -> &String,
+) {
+    if late.is_empty() {
+        return;
+    }
+    items.retain(|item| !late.contains_key(key(item)));
+    items.extend(late.into_values().flatten());
 }
 
 /// Extract the stream sequence (== KV revision) from a JetStream ACK subject.
@@ -836,12 +896,28 @@ fn stream_sequence_from_ack(reply: &str) -> Option<u64> {
 /// from a JetStream ACK subject ([`stream_sequence_from_ack`] has the shapes;
 /// the timestamp is two tokens after the sequence).
 fn ack_fields(reply: &str) -> Option<(u64, Option<u64>)> {
+    let (head, seq_idx) = ack_tokens(reply)?;
+    let seq = head[seq_idx].parse::<u64>().ok()?;
+    Some((seq, head[seq_idx + 2].parse::<u64>().ok()))
+}
+
+/// The stream sequence, the consumer sequence, and how many messages the
+/// consumer had left after this one.
+fn ack_delivery(reply: &str) -> Option<(u64, u64, u64)> {
+    let (head, seq_idx) = ack_tokens(reply)?;
+    let field = |i: usize| head[seq_idx + i].parse::<u64>().ok();
+    Some((field(0)?, field(1)?, field(3)?))
+}
+
+/// The leading tokens of a JetStream ACK subject, and where the stream sequence
+/// sits among them.
+fn ack_tokens(reply: &str) -> Option<([&str; 11], usize)> {
     // The stream-seq field sits at index 5 (legacy) or 7 (modern) and the
-    // timestamp two after it, so we only ever read the first 10 tokens. Keep
-    // those in a stack array and count the
-    // remainder with the iterator — no heap `Vec`, which on a large `scan()`
-    // would be one allocation per delivered message.
-    let mut head = [""; 10];
+    // pending count three after it, so we only ever read the first 11 tokens.
+    // Keep those in a stack array and count the remainder with the iterator —
+    // no heap `Vec`, which on a large `scan()` would be one allocation per
+    // delivered message.
+    let mut head = [""; 11];
     let mut count = 0usize;
     for (i, token) in reply.split('.').enumerate() {
         if i < head.len() {
@@ -854,9 +930,7 @@ fn ack_fields(reply: &str) -> Option<(u64, Option<u64>)> {
     }
     // Legacy form has exactly 9 tokens with no domain/account; anything longer
     // carries the two-token `<domain>.<account>` prefix, shifting fields right.
-    let stream_seq_idx = if count == 9 { 5 } else { 7 };
-    let seq = head[stream_seq_idx].parse::<u64>().ok()?;
-    Some((seq, head[stream_seq_idx + 2].parse::<u64>().ok()))
+    Some((head, if count == 9 { 5 } else { 7 }))
 }
 
 /// Unix milliseconds of a server timestamp; 0 (unknown) before the epoch.
@@ -895,25 +969,33 @@ fn is_empty_value(msg: &async_nats::Message) -> bool {
 }
 
 impl NatsKvReader {
-    /// Subscribe to last-per-subject messages for a KV prefix, calling `on_msg`
-    /// for each delivered message. Handles the subscribe-first race workaround,
-    /// consumer lifecycle, and cleanup.
+    /// Call `on_msg` with the last message of every subject under a KV prefix:
+    /// all of them, or an error.
+    ///
+    /// A **pull** consumer, so the server only sends what was asked for and a
+    /// bucket of any size fits the client's subscription. `Ok` means the
+    /// consumer reported nothing left and every message it sent arrived (their
+    /// consumer sequences run 1, 2, 3, ...). Anything else is an error.
+    ///
+    /// The third argument marks a message written after the listing started. A
+    /// key overwritten before the drain reaches it is gone from its old
+    /// position (history 1), and its new value arrives as such a message: the
+    /// drain runs until it has caught up, not until it has seen as many messages
+    /// as there were keys.
     async fn consume_last_per_subject(
         &self,
         prefix: &str,
         headers_only: bool,
-        mut on_msg: impl FnMut(async_nats::Message, String),
+        mut on_msg: impl FnMut(async_nats::Message, String, bool),
     ) -> Result<(), KvError> {
-        use async_nats::jetstream::consumer::push;
-        use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy};
+        use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
 
         // The bucket name is known at construction, so the subject filters are
         // built directly from `self.bucket` — no `kv.status()` round-trip just
-        // to read it back. Every *remaining* setup await below is still bounded
-        // by `timed()`: a half-dead NATS connection (CLOSE_WAIT) would otherwise
-        // park here before the per-message drain timer downstream ever starts,
-        // hanging scan()/keys() indefinitely — the same failure `timed()` guards
-        // on the write path.
+        // to read it back. Every await below is bounded by `timed()` or the
+        // per-message timeout: a half-dead NATS connection (CLOSE_WAIT) would
+        // otherwise park here forever, the same failure `timed()` guards on the
+        // write path.
         let bucket = self.bucket.as_str();
 
         let nats_filter = if prefix.is_empty() {
@@ -922,28 +1004,19 @@ impl NatsKvReader {
             format!("$KV.{bucket}.{prefix}>")
         };
 
-        // Work around async-nats <=0.46 subscribe-after-create race:
-        // subscribe to the inbox FIRST, then create the consumer.
-        let inbox = self.client.new_inbox();
-        let mut sub = timed(self.client.subscribe(inbox.clone()))
-            .await?
-            .map_err(|e| KvError::OperationFailed(format!("subscribe inbox: {e}")))?;
-
         let stream = timed(self.js.get_stream(format!("KV_{bucket}")))
             .await?
             .map_err(|e| KvError::OperationFailed(format!("get KV stream: {e}")))?;
+        // Read before the consumer exists: anything past it was written while
+        // this listing ran.
+        let started_at = stream.cached_info().state.last_sequence;
 
-        let consumer = timed(stream.create_consumer(push::Config {
-            deliver_subject: inbox,
+        let consumer = timed(stream.create_consumer(pull::Config {
             deliver_policy: DeliverPolicy::LastPerSubject,
             filter_subject: nats_filter,
             headers_only,
-            // This is a one-shot point-in-time drain — we never ack. Under
-            // the default `AckPolicy::Explicit`, JetStream stops delivering
-            // once `max_ack_pending` (default 1000) messages sit unacked,
-            // which would silently truncate scan()/keys() to the first ~1000
-            // keys (or stall waiting for deliveries that never come) on any
-            // larger bucket. `None` removes the ack-pending gate entirely.
+            // A one-shot drain: we never ack, and a message lost on the way is
+            // detected by its consumer sequence, not redelivered.
             ack_policy: AckPolicy::None,
             // Safety net for the best-effort `delete_consumer` below: if that
             // cleanup times out on a half-dead connection, JetStream still reaps
@@ -956,45 +1029,24 @@ impl NatsKvReader {
         .await?
         .map_err(|e| KvError::OperationFailed(format!("create consumer: {e}")))?;
 
-        let num_pending = consumer.cached_info().num_pending;
+        let kv_prefix = format!("$KV.{bucket}.");
+        let drained = drain_pull(&self.client, &consumer, |msg, sequence| {
+            let key = msg
+                .subject
+                .strip_prefix(&kv_prefix)
+                .unwrap_or(msg.subject.as_str())
+                .to_string();
+            on_msg(msg, key, sequence > started_at);
+        })
+        .await;
 
-        // Drain exactly `num_pending` messages, but bound each await: a half-dead
-        // connection (CLOSE_WAIT) would otherwise park this loop forever, the same
-        // failure `timed()` guards on the write path. On timeout we still fall
-        // through to consumer cleanup, then surface `Timeout`.
-        let mut timed_out = false;
-        if num_pending > 0 {
-            let mut delivered = 0u64;
-            let kv_prefix = format!("$KV.{bucket}.");
-
-            while delivered < num_pending {
-                match tokio::time::timeout(KV_OP_TIMEOUT, sub.next()).await {
-                    Ok(Some(msg)) => {
-                        let key = msg
-                            .subject
-                            .strip_prefix(&kv_prefix)
-                            .unwrap_or(msg.subject.as_str())
-                            .to_string();
-
-                        on_msg(msg, key);
-                        delivered += 1;
-                    }
-                    Ok(None) => break, // subscription closed early
-                    Err(_) => {
-                        timed_out = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Clean up ephemeral consumer (best-effort), even on timeout — a stalled
+        // Clean up ephemeral consumer (best-effort), even on failure — a stalled
         // scan shouldn't also leak a server-side consumer. A leaked consumer
         // lingers on the server and counts against per-stream limits, so surface
         // failures in observability without failing the operation. Bound the
         // delete with `timed()`: on the same half-dead (CLOSE_WAIT) connection
-        // that tripped the drain timeout above, an unbounded delete would re-park
-        // here forever, defeating the timeout recovery we just performed.
+        // that failed the drain, an unbounded delete would re-park here forever,
+        // defeating the timeout recovery we just performed.
         match timed(stream.delete_consumer(&consumer.cached_info().name)).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
@@ -1009,10 +1061,104 @@ impl NatsKvReader {
             }
         }
 
-        if timed_out {
-            return Err(KvError::Timeout);
+        drained
+    }
+}
+
+/// Pull everything a consumer has, handing each message and its stream sequence
+/// to `on_msg`. `Ok` only when the consumer has nothing left and no message was
+/// lost on the way.
+///
+/// Every request names the same inbox. The server shares its deliveries out
+/// among the requests in flight, but sends them in consumer-sequence order, so
+/// on one subscription they arrive in that order and a gap is a lost message.
+async fn drain_pull(
+    client: &async_nats::Client,
+    consumer: &async_nats::jetstream::consumer::PullConsumer,
+    mut on_msg: impl FnMut(async_nats::Message, u64),
+) -> Result<(), KvError> {
+    use async_nats::jetstream::consumer::pull::BatchConfig;
+
+    let initial = consumer.cached_info().num_pending;
+    if initial == 0 {
+        return Ok(());
+    }
+    let limit = initial.saturating_add(initial.max(LIST_MIN_CATCH_UP));
+    let incomplete = |why: String| KvError::OperationFailed(format!("listing incomplete: {why}"));
+
+    let inbox = async_nats::Subject::from(client.new_inbox());
+    let mut sub = timed(client.subscribe(inbox.clone()))
+        .await?
+        .map_err(|e| incomplete(format!("subscribe inbox: {e}")))?;
+
+    let batch = LIST_BATCH as u64;
+    // `asked` counts the messages the requests in flight are still good for,
+    // plus those received.
+    let (mut received, mut asked, mut statuses) = (0u64, 0u64, 0u64);
+    loop {
+        while asked.saturating_sub(received) <= (LIST_WINDOW - 1) * batch
+            && asked < initial.max(received + 1)
+        {
+            let request = BatchConfig {
+                batch: LIST_BATCH,
+                no_wait: true,
+                ..Default::default()
+            };
+            timed(consumer.request_batch(request, inbox.clone()))
+                .await?
+                .map_err(|e| incomplete(format!("pull request: {e}")))?;
+            asked += batch;
         }
-        Ok(())
+
+        let msg = timed(sub.next())
+            .await?
+            .ok_or_else(|| incomplete("subscription closed".into()))?;
+
+        if let Some(status) = msg.status {
+            // A request ended short: nothing was left for it, or it was
+            // refused. Only the server can say whether that is the end.
+            statuses += 1;
+            if statuses > LIST_MAX_STATUSES {
+                return Err(incomplete(format!(
+                    "no message after {statuses} status replies, last {status}: {}",
+                    msg.description.unwrap_or_default()
+                )));
+            }
+            let info = timed(consumer.get_info())
+                .await?
+                .map_err(|e| incomplete(format!("consumer info after {status}: {e}")))?;
+            // Equal: nothing is on its way. More: keep reading.
+            if info.delivered.consumer_sequence == received {
+                if info.num_pending == 0 {
+                    return Ok(());
+                }
+                asked = received;
+            }
+            continue;
+        }
+        statuses = 0;
+
+        let (sequence, position, pending) = msg
+            .reply
+            .as_deref()
+            .and_then(ack_delivery)
+            .ok_or_else(|| incomplete("a delivery with no readable ack subject".into()))?;
+        if position != received + 1 {
+            return Err(incomplete(format!(
+                "{} messages lost after the first {received}",
+                position.saturating_sub(received + 1)
+            )));
+        }
+        received = position;
+        on_msg(msg, sequence);
+        if pending == 0 {
+            return Ok(());
+        }
+        if received > limit {
+            return Err(incomplete(format!(
+                "writes outpaced the listing: {received} messages for {initial} keys"
+            )));
+        }
     }
 }
 
@@ -1127,7 +1273,18 @@ async fn stream_watch(
             }
         }
     }
-    Ok(())
+    if tx.is_closed() {
+        return Ok(());
+    }
+    Err(watch_ended())
+}
+
+/// A watch never ends by itself: its stream finishing means the subscription is
+/// gone (the client gave up on its connection), possibly part way through the
+/// initial replay.
+fn watch_ended() -> KvError {
+    error!("NATS KV watch subscription closed");
+    KvError::WatchError("watch subscription closed".into())
 }
 
 /// Cadence of the floor guard's no-traffic backstop probe (one stream-info
@@ -1232,7 +1389,7 @@ async fn stream_watch_floor_guarded(
     loop {
         tokio::select! {
             entry = watcher.next() => {
-                let Some(entry) = entry else { break };
+                let Some(entry) = entry else { return Err(watch_ended()) };
                 match entry {
                     Ok(entry) => {
                         let revision = entry.revision;
@@ -1785,7 +1942,10 @@ impl KvWatcher for NatsKvWatcher {
                 }
             }
         }
-        Ok(())
+        if tx.is_closed() {
+            return Ok(());
+        }
+        Err(watch_ended())
     }
 
     async fn retention(&self) -> Result<Option<Retention>, KvError> {
